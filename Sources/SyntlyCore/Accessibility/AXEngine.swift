@@ -498,13 +498,19 @@ public final class AXEngine {
 
         lastFocusedElement = element
 
-        let rawFullText = readElementFullText(
+        let readResult = readElementTextWithSource(
             element,
             prefetchedValue: prefetchedValue,
             isConfirmedEditableRoot: isConfirmedEditableRoot
         )
+        let rawFullText = readResult.text
         let selectedRange = copyRangeAttribute(element, attribute: kAXSelectedTextRangeAttribute)
-        let fullText = isPlaceholderText(rawFullText, for: element, selectedRange: selectedRange) ? "" : rawFullText
+        let fullText = isPlaceholderText(
+            rawFullText,
+            for: element,
+            selectedRange: selectedRange,
+            cameFromDirectAXValue: readResult.cameFromDirectAXValue
+        ) ? "" : rawFullText
         // Skip kAXSelectedTextAttribute IPC completely when empty/placeholder or selection length == 0
         let selectedText: String? = (!fullText.isEmpty && (selectedRange == nil || selectedRange!.length > 0))
             ? copyStringAttribute(element, attribute: kAXSelectedTextAttribute)
@@ -1453,32 +1459,125 @@ public final class AXEngine {
 
     // MARK: - Placeholder Text Detection
 
-    private static let emptyPlaceholderDOMClasses: Set<String> = [
-        "placeholder",
+    /// Explicit empty-editor CSS state classes managed by web frameworks (Google Messages `is-empty`,
+    /// TipTap/ProseMirror `is-editor-empty`, Quill `ql-blank`, etc.) that are added ONLY while the editor
+    /// is empty and removed on the first keystroke. Safe to honor regardless of `AXSelectedTextRange`
+    /// (e.g. when clicking inside an empty box places the caret after CSS placeholder text at `{12, 0}`).
+    private static let unconditionalEmptyEditorDOMClasses: Set<String> = [
         "is-empty",
         "is-editor-empty",
         "ql-blank",
         "prosemirror-placeholder",
         "drafteditor-placeholder",
-        "cm-placeholder"
+        "cm-placeholder",
+        "placeholder-visible",
+        "show-placeholder",
+        "empty-placeholder"
     ]
 
-    /// Pure decision helper determining whether `rawText` read from `kAXValueAttribute` is actually
-    /// placeholder text rather than user-typed content.
+    private static let emptyEditorDOMClasses: Set<String> =
+        unconditionalEmptyEditorDOMClasses.union(["placeholder"])
+
+    private static let dedicatedTextControlRoles: Set<String> = [
+        kAXTextAreaRole as String,
+        kAXTextFieldRole as String,
+        kAXComboBoxRole as String,
+        "AXSearchField"
+    ]
+
+    /// Returns true when the focused editor element carries a framework-managed empty-editor CSS state class.
+    public static func hasUnconditionalEmptyEditorDOMClass(_ classes: [String]) -> Bool {
+        for raw in classes {
+            if unconditionalEmptyEditorDOMClasses.contains(raw.lowercased()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns true when the focused editor element itself carries an explicit empty-editor CSS state class.
+    /// Intentionally excludes Tailwind utility classes like `placeholder:text-gray-400` or `placeholder-gray-500`.
+    public static func hasEmptyEditorDOMClass(_ classes: [String]) -> Bool {
+        for raw in classes {
+            let cls = raw.lowercased()
+            if emptyEditorDOMClasses.contains(cls) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns true when a child/descendant DOM node inside an editable container is a placeholder node
+    /// (e.g. Blink UA shadow DOM `<div id="placeholder">`, YouTube `#placeholder-area`,
+    /// Angular/Material `.input-placeholder`, ProseMirror `p.placeholder`, Draft.js `public-DraftEditorPlaceholder-inner`).
+    /// Intentionally excludes Tailwind styling utilities (`placeholder:*`, `placeholder-gray-*`, etc.).
+    public static func isPlaceholderDOMNode(identifier: String?, classes: [String]) -> Bool {
+        if let id = identifier?.lowercased(), !id.isEmpty {
+            if id == "placeholder" || id.contains("placeholder") {
+                return true
+            }
+        }
+        for raw in classes {
+            let cls = raw.lowercased()
+            if cls.contains(":") { continue }
+            if emptyEditorDOMClasses.contains(cls) { return true }
+            if cls.hasSuffix("-placeholder") || cls.hasSuffix("_placeholder") { return true }
+            if cls.hasPrefix("placeholder-text") || cls.hasPrefix("placeholder_text") ||
+               cls.hasPrefix("placeholder-label") || cls.hasPrefix("placeholder_label") ||
+               cls.hasPrefix("placeholder-area") || cls.hasPrefix("placeholder_area") ||
+               cls.hasPrefix("placeholder-inner") || cls.hasPrefix("placeholder-content") {
+                return true
+            }
+            if cls.contains("drafteditorplaceholder") { return true }
+        }
+        return false
+    }
+
+    /// Decides whether `readElementTextWithSource` should walk descendant `AXStaticText` nodes.
+    /// Never walks children when `kAXValueAttribute` explicitly returned `""` on a dedicated text control
+    /// (`AXTextArea`, `AXTextField`, `AXSearchField`, `AXComboBox`) or when `numberOfCharacters == 0`
+    /// alongside an explicit empty `kAXValueAttribute` (prevents scraping Blink Shadow DOM / child placeholders).
+    public static func shouldFallbackToChildStaticText(
+        role: String,
+        directAXValue: String?,
+        numberOfCharacters: Int?,
+        isConfirmedEditableRoot: Bool,
+        hasEditableAncestor: Bool
+    ) -> Bool {
+        if let direct = directAXValue {
+            if !direct.isEmpty { return false }
+            if dedicatedTextControlRoles.contains(role) { return false }
+            if numberOfCharacters == 0 { return false }
+            return isConfirmedEditableRoot || hasEditableAncestor
+        }
+        if dedicatedTextControlRoles.contains(role), numberOfCharacters == 0 {
+            return false
+        }
+        return isConfirmedEditableRoot || hasEditableAncestor
+    }
+
+    /// Pure decision helper determining whether `rawText` read from `kAXValueAttribute` or child nodes
+    /// is actually placeholder text rather than user-typed content.
     public static func isPlaceholderValue(
         _ rawText: String,
         selectedRange: NSRange?,
+        cameFromDirectAXValue: Bool = true,
         placeholderValue: String? = nil,
         parentPlaceholderValue: String? = nil,
+        grandparentPlaceholderValue: String? = nil,
         childPlaceholderValue: String? = nil,
+        numberOfCharacters: Int? = nil,
+        firstCharStringForRange: String? = nil,
         description: String? = nil,
         title: String? = nil,
         help: String? = nil,
+        titleUIElementText: String? = nil,
         parentDescription: String? = nil,
         parentTitle: String? = nil,
+        grandparentDescription: String? = nil,
         domClasses: [String] = [],
-        singleChildDomClasses: [String] = [],
-        singleChildText: String? = nil,
+        placeholderChildTexts: [String] = [],
+        hasEmptyPlaceholderChild: Bool = false,
         siblingStaticTexts: [String] = []
     ) -> Bool {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1493,8 +1592,16 @@ public final class AXEngine {
             return typographicallyEqual(trimmed, cTrimmed)
         }
 
-        // 1. Explicit AXPlaceholderValue match on element, immediate parent, or first child
-        if matchesTrimmed(placeholderValue) || matchesTrimmed(parentPlaceholderValue) || matchesTrimmed(childPlaceholderValue) {
+        // 1. Explicit AXPlaceholderValue match on element, ancestors, or child
+        if matchesTrimmed(placeholderValue) || matchesTrimmed(parentPlaceholderValue) ||
+            matchesTrimmed(grandparentPlaceholderValue) || matchesTrimmed(childPlaceholderValue) {
+            return true
+        }
+
+        // 1b. Explicit framework empty-editor state class on the focused element itself
+        // (e.g. Google Messages `["input", "is-empty"]` where clicking to the right of `"Text message\n"`
+        // reports `AXSelectedTextRange = {12, 0}` instead of `{0, 0}`).
+        if !trimmed.contains("\n") && hasUnconditionalEmptyEditorDOMClass(domClasses) {
             return true
         }
 
@@ -1505,52 +1612,73 @@ public final class AXEngine {
             return false
         }
 
-        // 2. AXDescription / AXTitle / AXHelp verbatim match when caret is untouched at 0
-        // (Safe even when selectedRange is nil in web inputs because it requires exact text equality with the field's label)
+        // 2. Backing text storage emptiness (strictly gated on direct AXValue + explicit {0, 0} caret
+        //    and no real character at range {0, 1}, preventing AppKit NSTextField / web container false positives)
+        if cameFromDirectAXValue, let sel = selectedRange, sel.location == 0 && sel.length == 0 {
+            let hasRealFirstChar = (firstCharStringForRange?.isEmpty == false)
+            if !hasRealFirstChar {
+                if let numChars = numberOfCharacters, numChars == 0 {
+                    return true
+                }
+                if let firstChar = firstCharStringForRange, firstChar.isEmpty {
+                    return true
+                }
+            }
+        }
+
+        // 3. AXDescription / AXTitle / AXHelp / AXTitleUIElement verbatim match when caret is untouched at 0/nil
         if matchesTrimmed(description) || matchesTrimmed(title) || matchesTrimmed(help) ||
-            matchesTrimmed(parentDescription) || matchesTrimmed(parentTitle) {
+            matchesTrimmed(titleUIElementText) ||
+            matchesTrimmed(parentDescription) || matchesTrimmed(parentTitle) ||
+            matchesTrimmed(grandparentDescription) {
             return true
         }
 
-        // 3. Web / Electron rich-text editors (ProseMirror, TipTap, Quill, Slate, CodeMirror)
-        // Only match when caret is explicitly reported at {0, 0} (never when selectedRange is unsupported/nil),
-        // and for a child node only when it is the sole child and its own text matches `rawText` (or is empty ::before).
+        // 4. Placeholder DOM nodes & empty-editor CSS classes:
+        // 4a. Exact verbatim match against a placeholder child DOM node (safe even when selectedRange is nil)
+        if placeholderChildTexts.contains(where: { matchesTrimmed($0) }) {
+            return true
+        }
+        // 4b. Explicit caret {0, 0} empty-editor CSS classes on element itself, or empty ::before placeholder child
         if let sel = selectedRange, sel.location == 0 && sel.length == 0 {
-            for cls in domClasses {
-                if emptyPlaceholderDOMClasses.contains(cls.lowercased()) {
-                    return true
-                }
-            }
-            if singleChildText == nil || singleChildText!.isEmpty || matchesTrimmed(singleChildText) {
-                for cls in singleChildDomClasses {
-                    if emptyPlaceholderDOMClasses.contains(cls.lowercased()) {
-                        return true
-                    }
-                }
+            if hasEmptyEditorDOMClass(domClasses) || hasEmptyPlaceholderChild {
+                return true
             }
         }
 
-        // 4. SwiftUI ZStack / AppKit sibling AXStaticText placeholder overlay with exact single-line text match
+        // 5. SwiftUI ZStack / AppKit / web wrapped sibling placeholder overlay with exact single-line text match
         if trimmed.count <= 120 && !trimmed.contains("\n") {
-            for siblingText in siblingStaticTexts {
-                if matchesTrimmed(siblingText) {
-                    return true
-                }
+            if siblingStaticTexts.contains(where: { matchesTrimmed($0) }) {
+                return true
             }
         }
 
         return false
     }
 
-    private func isPlaceholderText(_ rawText: String, for element: AXUIElement, selectedRange: NSRange?) -> Bool {
+    private func isPlaceholderText(
+        _ rawText: String,
+        for element: AXUIElement,
+        selectedRange: NSRange?,
+        cameFromDirectAXValue: Bool
+    ) -> Bool {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 200 else {
             return false
         }
 
-        // Fast check #1: direct AXPlaceholderValue on the focused element
+        // Fast check #1: direct AXPlaceholderValue or framework empty-editor DOM state class
         let directPlaceholder = copyStringAttribute(element, attribute: kAXPlaceholderValueAttribute)
-        if Self.isPlaceholderValue(rawText, selectedRange: selectedRange, placeholderValue: directPlaceholder) {
+        let domClasses: [String] = !trimmed.contains("\n")
+            ? copyStringArrayAttribute(element, attribute: "AXDOMClassList")
+            : []
+        if Self.isPlaceholderValue(
+            rawText,
+            selectedRange: selectedRange,
+            cameFromDirectAXValue: cameFromDirectAXValue,
+            placeholderValue: directPlaceholder,
+            domClasses: domClasses
+        ) {
             return true
         }
 
@@ -1560,61 +1688,193 @@ public final class AXEngine {
             return false
         }
 
+        let isExplicitZeroCaret = (selectedRange?.location == 0 && selectedRange?.length == 0)
+        let numChars: Int? = (cameFromDirectAXValue && isExplicitZeroCaret)
+            ? copyIntAttribute(element, attribute: kAXNumberOfCharactersAttribute)
+            : nil
+        let firstChar: String? = (cameFromDirectAXValue && isExplicitZeroCaret)
+            ? copyFirstCharStringForRange(element)
+            : nil
+
         let desc = copyStringAttribute(element, attribute: kAXDescriptionAttribute)
         let title = copyStringAttribute(element, attribute: kAXTitleAttribute)
         let help = copyStringAttribute(element, attribute: kAXHelpAttribute)
-        let domClasses = copyStringArrayAttribute(element, attribute: "AXDOMClassList")
+        let fullDomClasses = !domClasses.isEmpty ? domClasses : copyStringArrayAttribute(element, attribute: "AXDOMClassList")
+        let titleUIElementText = copyElementAttribute(element, attribute: kAXTitleUIElementAttribute)
+            .flatMap { extractShallowNodeText($0, maxDepth: 2) }
 
         var parentPlaceholder: String?
         var parentDesc: String?
         var parentTitle: String?
+        var grandparentPlaceholder: String?
+        var grandparentDesc: String?
         var siblingStaticTexts: [String] = []
+        let checkSiblings = (trimmed.count <= 120 && !trimmed.contains("\n"))
 
         if let parent = copyElementAttribute(element, attribute: kAXParentAttribute) {
             parentPlaceholder = copyStringAttribute(parent, attribute: kAXPlaceholderValueAttribute)
             parentDesc = copyStringAttribute(parent, attribute: kAXDescriptionAttribute)
             parentTitle = copyStringAttribute(parent, attribute: kAXTitleAttribute)
 
-            if trimmed.count <= 120 && !trimmed.contains("\n") {
-                let siblings = copyChildrenAttribute(parent)
-                for sibling in siblings.prefix(8) {
-                    if CFEqual(sibling, element) { continue }
-                    if copyStringAttribute(sibling, attribute: kAXRoleAttribute) == (kAXStaticTextRole as String),
-                       let sibVal = copyStringAttribute(sibling, attribute: kAXValueAttribute) {
-                        siblingStaticTexts.append(sibVal)
-                    }
+            if checkSiblings {
+                siblingStaticTexts.append(contentsOf: collectSiblingOverlayTexts(in: parent, excluding: element))
+            }
+
+            if let grandparent = copyElementAttribute(parent, attribute: kAXParentAttribute) {
+                grandparentPlaceholder = copyStringAttribute(grandparent, attribute: kAXPlaceholderValueAttribute)
+                grandparentDesc = copyStringAttribute(grandparent, attribute: kAXDescriptionAttribute)
+                if checkSiblings {
+                    siblingStaticTexts.append(contentsOf: collectSiblingOverlayTexts(in: grandparent, excluding: parent))
                 }
             }
         }
 
         var childPlaceholder: String?
-        var singleChildDomClasses: [String] = []
-        var singleChildText: String?
+        var placeholderChildTexts: [String] = []
+        var foundEmptyPlaceholderNode = false
+        var hasNonPlaceholderNonEmptyText = false
+
         let children = copyChildrenAttribute(element)
         if let firstChild = children.first {
             childPlaceholder = copyStringAttribute(firstChild, attribute: kAXPlaceholderValueAttribute)
-            if children.count == 1 {
-                singleChildDomClasses = copyStringArrayAttribute(firstChild, attribute: "AXDOMClassList")
-                singleChildText = copyStringAttribute(firstChild, attribute: kAXValueAttribute)
+        }
+
+        func inspectChildNode(_ node: AXUIElement, depth: Int) {
+            let identifier = copyStringAttribute(node, attribute: "AXDOMIdentifier")
+            let classes = copyStringArrayAttribute(node, attribute: "AXDOMClassList")
+            let nodeText = extractShallowNodeText(node, maxDepth: 1)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if Self.isPlaceholderDOMNode(identifier: identifier, classes: classes) {
+                if let t = nodeText, !t.isEmpty {
+                    placeholderChildTexts.append(t)
+                } else {
+                    foundEmptyPlaceholderNode = true
+                }
+            } else if let t = nodeText, !t.isEmpty {
+                hasNonPlaceholderNonEmptyText = true
+            }
+
+            if depth == 0 {
+                let role = copyStringAttribute(node, attribute: kAXRoleAttribute) ?? ""
+                if role == "AXGroup" || role == "AXGenericContainer" || role == "AXParagraph" {
+                    let subChildren = copyChildrenAttribute(node)
+                    if subChildren.count <= 2 {
+                        for sub in subChildren {
+                            inspectChildNode(sub, depth: 1)
+                        }
+                    }
+                }
             }
         }
+
+        for child in children.prefix(4) {
+            inspectChildNode(child, depth: 0)
+        }
+        let hasEmptyPlaceholderChild = foundEmptyPlaceholderNode && !hasNonPlaceholderNonEmptyText
 
         return Self.isPlaceholderValue(
             rawText,
             selectedRange: selectedRange,
+            cameFromDirectAXValue: cameFromDirectAXValue,
             placeholderValue: directPlaceholder,
             parentPlaceholderValue: parentPlaceholder,
+            grandparentPlaceholderValue: grandparentPlaceholder,
             childPlaceholderValue: childPlaceholder,
+            numberOfCharacters: numChars,
+            firstCharStringForRange: firstChar,
             description: desc,
             title: title,
             help: help,
+            titleUIElementText: titleUIElementText,
             parentDescription: parentDesc,
             parentTitle: parentTitle,
-            domClasses: domClasses,
-            singleChildDomClasses: singleChildDomClasses,
-            singleChildText: singleChildText,
+            grandparentDescription: grandparentDesc,
+            domClasses: fullDomClasses,
+            placeholderChildTexts: placeholderChildTexts,
+            hasEmptyPlaceholderChild: hasEmptyPlaceholderChild,
             siblingStaticTexts: siblingStaticTexts
         )
+    }
+
+    private func extractShallowNodeText(_ node: AXUIElement, maxDepth: Int = 2) -> String? {
+        if let val = copyStringAttribute(node, attribute: kAXValueAttribute),
+           !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return val
+        }
+        if let title = copyStringAttribute(node, attribute: kAXTitleAttribute),
+           !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return title
+        }
+        guard maxDepth > 0 else { return nil }
+        let children = copyChildrenAttribute(node)
+        guard children.count <= 2 else { return nil }
+        var visited = 0
+        for child in children {
+            visited += 1
+            guard visited <= 4 else { break }
+            let role = copyStringAttribute(child, attribute: kAXRoleAttribute) ?? ""
+            if role == (kAXStaticTextRole as String) {
+                if let val = copyStringAttribute(child, attribute: kAXValueAttribute),
+                   !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return val
+                }
+            } else if let nested = extractShallowNodeText(child, maxDepth: maxDepth - 1) {
+                return nested
+            }
+        }
+        return nil
+    }
+
+    private func collectSiblingOverlayTexts(in container: AXUIElement, excluding excluded: AXUIElement) -> [String] {
+        var results: [String] = []
+        let siblings = copyChildrenAttribute(container)
+        for sibling in siblings.prefix(8) {
+            if CFEqual(sibling, excluded) { continue }
+            if let ph = copyStringAttribute(sibling, attribute: kAXPlaceholderValueAttribute),
+               !ph.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                results.append(ph)
+            }
+            let role = copyStringAttribute(sibling, attribute: kAXRoleAttribute) ?? ""
+            if role == (kAXStaticTextRole as String) {
+                if let sibVal = copyStringAttribute(sibling, attribute: kAXValueAttribute),
+                   !sibVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    results.append(sibVal)
+                }
+            } else if role == "AXGroup" || role == "AXGenericContainer" || role == (kAXTextFieldRole as String) {
+                let subChildren = copyChildrenAttribute(sibling)
+                if subChildren.count <= 2,
+                   let wrapped = extractShallowNodeText(sibling, maxDepth: 2),
+                   !wrapped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    results.append(wrapped)
+                }
+            }
+        }
+        return results
+    }
+
+    private func copyIntAttribute(_ element: AXUIElement, attribute: String) -> Int? {
+        guard elementAccessor == nil else { return nil }
+        var valueRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &valueRef)
+        guard err == .success, let num = valueRef as? NSNumber else { return nil }
+        return num.intValue
+    }
+
+    private func copyFirstCharStringForRange(_ element: AXUIElement) -> String? {
+        guard elementAccessor == nil else { return nil }
+        var cfRange = CFRange(location: 0, length: 1)
+        guard let rangeVal = AXValueCreate(.cfRange, &cfRange) else { return nil }
+        var strRef: CFTypeRef?
+        let err = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXStringForRangeParameterizedAttribute as CFString,
+            rangeVal,
+            &strRef
+        )
+        guard err == .success, let val = strRef else { return nil }
+        if let str = val as? String { return str }
+        if let attr = val as? NSAttributedString { return attr.string }
+        return nil
     }
 
     private func copyStringArrayAttribute(_ element: AXUIElement, attribute: String) -> [String] {
@@ -1738,17 +1998,39 @@ public final class AXEngine {
         prefetchedValue: String?,
         isConfirmedEditableRoot: Bool = false
     ) -> String {
-        if let prefetched = prefetchedValue, !prefetched.isEmpty {
-            return prefetched
+        readElementTextWithSource(
+            element,
+            prefetchedValue: prefetchedValue,
+            isConfirmedEditableRoot: isConfirmedEditableRoot
+        ).text
+    }
+
+    private func readElementTextWithSource(
+        _ element: AXUIElement,
+        prefetchedValue: String?,
+        isConfirmedEditableRoot: Bool = false
+    ) -> (text: String, cameFromDirectAXValue: Bool) {
+        let directValue: String? = prefetchedValue ?? copyStringAttribute(element, attribute: kAXValueAttribute)
+        if let direct = directValue, !direct.isEmpty {
+            return (direct, true)
         }
-        if let direct = copyStringAttribute(element, attribute: kAXValueAttribute), !direct.isEmpty {
-            return direct
-        }
-        // Only walk children for web contenteditable elements when direct kAXValueAttribute was nil/empty
-        guard isConfirmedEditableRoot ||
-              copyElementAttribute(element, attribute: "AXEditableAncestor") != nil ||
-              copyElementAttribute(element, attribute: "AXHighestEditableAncestor") != nil else {
-            return prefetchedValue ?? ""
+
+        let role = copyStringAttribute(element, attribute: kAXRoleAttribute) ?? ""
+        let numChars: Int? = (directValue == "" || Self.dedicatedTextControlRoles.contains(role))
+            ? copyIntAttribute(element, attribute: kAXNumberOfCharactersAttribute)
+            : nil
+        let hasEditableAncestor = isConfirmedEditableRoot ||
+            copyElementAttribute(element, attribute: "AXEditableAncestor") != nil ||
+            copyElementAttribute(element, attribute: "AXHighestEditableAncestor") != nil
+
+        guard Self.shouldFallbackToChildStaticText(
+            role: role,
+            directAXValue: directValue,
+            numberOfCharacters: numChars,
+            isConfirmedEditableRoot: isConfirmedEditableRoot,
+            hasEditableAncestor: hasEditableAncestor
+        ) else {
+            return ("", directValue != nil)
         }
 
         var parts: [String] = []
@@ -1758,8 +2040,17 @@ public final class AXEngine {
         func collectText(_ node: AXUIElement, depth: Int) {
             guard depth <= 8, visited < 256 else { return }
             visited += 1
-            let role = copyStringAttribute(node, attribute: kAXRoleAttribute) ?? ""
-            if role == (kAXStaticTextRole as String) {
+
+            if depth > 0 {
+                let identifier = copyStringAttribute(node, attribute: "AXDOMIdentifier")
+                let classes = copyStringArrayAttribute(node, attribute: "AXDOMClassList")
+                if Self.isPlaceholderDOMNode(identifier: identifier, classes: classes) {
+                    return
+                }
+            }
+
+            let nodeRole = copyStringAttribute(node, attribute: kAXRoleAttribute) ?? ""
+            if nodeRole == (kAXStaticTextRole as String) {
                 if let val = copyStringAttribute(node, attribute: kAXValueAttribute), !val.isEmpty {
                     parts.append(val)
                 }
@@ -1776,7 +2067,7 @@ public final class AXEngine {
             for child in children {
                 collectText(child, depth: depth + 1)
             }
-            if depth > 0 && blockRoles.contains(role) && parts.count > beforeCount {
+            if depth > 0 && blockRoles.contains(nodeRole) && parts.count > beforeCount {
                 parts.append("\n")
             }
         }
@@ -1785,7 +2076,7 @@ public final class AXEngine {
         while parts.last == "\n" {
             parts.removeLast()
         }
-        return parts.joined()
+        return (parts.joined(), false)
     }
 
     private func copyStringAttribute(_ element: AXUIElement, attribute: String) -> String? {

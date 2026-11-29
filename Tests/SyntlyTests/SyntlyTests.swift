@@ -1991,11 +1991,16 @@ final class SyntlyEndToEndTests: XCTestCase {
             placeholderValue: "Work with Codex"
         ))
 
-        // 2. Parent or child AXPlaceholderValue match (SwiftUI wrapper / ProseMirror <p>)
+        // 2. Ancestor or child AXPlaceholderValue match (SwiftUI wrapper / web shadow container / ProseMirror <p>)
         XCTAssertTrue(AXEngine.isPlaceholderValue(
             "Work with Codex",
             selectedRange: NSRange(location: 0, length: 0),
             parentPlaceholderValue: "Work with Codex"
+        ))
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Text message",
+            selectedRange: nil,
+            grandparentPlaceholderValue: "Text message"
         ))
         XCTAssertTrue(AXEngine.isPlaceholderValue(
             "Work with Codex",
@@ -2003,11 +2008,17 @@ final class SyntlyEndToEndTests: XCTestCase {
             childPlaceholderValue: "Work with Codex"
         ))
 
-        // 3. AXDescription / AXTitle matches when caret is untouched at 0, but NOT when user typed past 0
+        // 3. AXDescription / AXTitle / AXTitleUIElement matches when caret is untouched at 0 or nil,
+        //    but NOT when user typed past index 0
         XCTAssertTrue(AXEngine.isPlaceholderValue(
             "Work with Codex",
             selectedRange: NSRange(location: 0, length: 0),
             description: "Work with Codex"
+        ))
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Text message",
+            selectedRange: nil,
+            titleUIElementText: "Text message"
         ))
         XCTAssertFalse(AXEngine.isPlaceholderValue(
             "Work with Codex",
@@ -2015,61 +2026,179 @@ final class SyntlyEndToEndTests: XCTestCase {
             description: "Work with Codex"
         ))
 
-        // 4. Web/Electron ProseMirror/TipTap/Quill empty placeholder CSS classes:
-        // Matches ONLY when caret is explicitly {0, 0} and child text is empty or matches rawText
+        // 4. Child-fallback decision helper: never scrape placeholder children when a dedicated text control
+        //    or AXNumberOfCharacters == 0 explicitly reports empty, while still allowing nil-AXValue web contenteditable
+        XCTAssertFalse(AXEngine.shouldFallbackToChildStaticText(
+            role: kAXTextAreaRole as String,
+            directAXValue: "",
+            numberOfCharacters: 0,
+            isConfirmedEditableRoot: true,
+            hasEditableAncestor: true
+        ))
+        XCTAssertFalse(AXEngine.shouldFallbackToChildStaticText(
+            role: kAXTextFieldRole as String,
+            directAXValue: "",
+            numberOfCharacters: nil,
+            isConfirmedEditableRoot: false,
+            hasEditableAncestor: false
+        ))
+        XCTAssertFalse(AXEngine.shouldFallbackToChildStaticText(
+            role: "AXGroup",
+            directAXValue: "",
+            numberOfCharacters: 0,
+            isConfirmedEditableRoot: true,
+            hasEditableAncestor: true
+        ))
+        XCTAssertTrue(AXEngine.shouldFallbackToChildStaticText(
+            role: "AXGroup",
+            directAXValue: nil,
+            numberOfCharacters: nil,
+            isConfirmedEditableRoot: true,
+            hasEditableAncestor: true
+        ))
+
+        // 5. DOM placeholder node helper vs Tailwind CSS utility classes
+        XCTAssertTrue(AXEngine.isPlaceholderDOMNode(identifier: "placeholder", classes: []))
+        XCTAssertTrue(AXEngine.isPlaceholderDOMNode(identifier: "placeholder-area", classes: []))
+        XCTAssertTrue(AXEngine.isPlaceholderDOMNode(identifier: nil, classes: ["input-placeholder"]))
+        XCTAssertTrue(AXEngine.isPlaceholderDOMNode(identifier: nil, classes: ["mws-placeholder"]))
+        XCTAssertTrue(AXEngine.isPlaceholderDOMNode(identifier: nil, classes: ["public-DraftEditorPlaceholder-inner"]))
+        XCTAssertTrue(AXEngine.isPlaceholderDOMNode(identifier: nil, classes: ["is-empty"]))
+        XCTAssertFalse(AXEngine.isPlaceholderDOMNode(identifier: nil, classes: ["placeholder:text-gray-400", "placeholder-gray-500", "placeholder-shown:border-blue-500"]))
+        XCTAssertFalse(AXEngine.hasEmptyEditorDOMClass(["placeholder:text-gray-400", "placeholder-gray-500"]))
+        XCTAssertTrue(AXEngine.hasEmptyEditorDOMClass(["ProseMirror", "is-editor-empty"]))
+
+        // 6. Google Messages for Web ("Text message") regressions in Chrome
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Text message",
+            selectedRange: NSRange(location: 0, length: 0),
+            cameFromDirectAXValue: true,
+            numberOfCharacters: 0,
+            firstCharStringForRange: ""
+        ))
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Text message",
+            selectedRange: NSRange(location: 0, length: 0),
+            cameFromDirectAXValue: true,
+            numberOfCharacters: 0,
+            firstCharStringForRange: nil
+        ))
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Text message",
+            selectedRange: nil,
+            placeholderChildTexts: ["Text message"]
+        ))
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Text message",
+            selectedRange: NSRange(location: 0, length: 0),
+            siblingStaticTexts: ["Text message"]
+        ))
+
+        // 7. ChatGPT ("Work with Codex") regressions: ProseMirror empty placeholder child, native AXNumberOfCharacters == 0,
+        //    and Tailwind utility classes on filled input at caret 0
         XCTAssertTrue(AXEngine.isPlaceholderValue(
             "Work with Codex",
             selectedRange: NSRange(location: 0, length: 0),
-            singleChildDomClasses: ["placeholder", "is-empty"],
-            singleChildText: "Work with Codex"
+            hasEmptyPlaceholderChild: true
+        ))
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Work with Codex",
+            selectedRange: NSRange(location: 0, length: 0),
+            cameFromDirectAXValue: true,
+            numberOfCharacters: 0,
+            firstCharStringForRange: nil
         ))
         XCTAssertFalse(AXEngine.isPlaceholderValue(
-            "Work with Codex",
-            selectedRange: NSRange(location: 15, length: 0),
-            singleChildDomClasses: ["placeholder"],
-            singleChildText: "Work with Codex"
+            "Explain closures",
+            selectedRange: NSRange(location: 0, length: 0),
+            cameFromDirectAXValue: true,
+            numberOfCharacters: 16,
+            firstCharStringForRange: "E",
+            domClasses: ["placeholder:text-gray-400", "placeholder-gray-500"]
         ))
 
-        // 5. Regression test for Chrome websites (e.g. YouTube comments "Somehow, this become meta"):
-        // Even if selectedRange is nil in a web component, or a hidden child has class "placeholder" ("Add a comment..."),
-        // real user-typed text MUST NEVER be suppressed!
+        // 8. Real user-typed text regressions (YouTube Chrome comments, AppKit NSTextField, Google Messages draft)
+        // YouTube comment "Somehow, this become meta" even when selectedRange is nil or hidden child has class "placeholder":
         XCTAssertFalse(AXEngine.isPlaceholderValue(
             "Somehow, this become meta",
             selectedRange: nil,
+            cameFromDirectAXValue: true,
             placeholderValue: "Add a comment...",
+            numberOfCharacters: 0,
+            firstCharStringForRange: "",
             description: "Add a comment...",
-            singleChildDomClasses: ["placeholder"],
-            singleChildText: "Add a comment..."
+            placeholderChildTexts: ["Add a comment..."]
         ))
+        // YouTube comment aggregated from child static text nodes when numChars == 0 and firstChar == nil:
         XCTAssertFalse(AXEngine.isPlaceholderValue(
             "Somehow, this become meta",
             selectedRange: NSRange(location: 0, length: 0),
+            cameFromDirectAXValue: false,
             placeholderValue: "Add a comment...",
+            numberOfCharacters: 0,
+            firstCharStringForRange: nil,
             description: "Add a comment...",
-            singleChildDomClasses: ["placeholder"],
-            singleChildText: "Add a comment..."
+            placeholderChildTexts: ["Add a comment..."]
+        ))
+        // AppKit NSTextField with real text at caret {0, 0} returns numChars == 0 AND firstChar == "H":
+        XCTAssertFalse(AXEngine.isPlaceholderValue(
+            "Hello world",
+            selectedRange: NSRange(location: 0, length: 0),
+            cameFromDirectAXValue: true,
+            placeholderValue: "Placeholder",
+            numberOfCharacters: 0,
+            firstCharStringForRange: "H"
+        ))
+        // Real typed text in Google Messages while placeholderValue is set:
+        XCTAssertFalse(AXEngine.isPlaceholderValue(
+            "Hey Zoe",
+            selectedRange: NSRange(location: 7, length: 0),
+            placeholderValue: "Text message"
+        ))
+        // Real user draft even when cursor was moved back to index 0:
+        XCTAssertFalse(AXEngine.isPlaceholderValue(
+            "Fix the bug in AXEngine",
+            selectedRange: NSRange(location: 0, length: 0),
+            placeholderValue: "Work with Codex",
+            description: "Work with Codex"
         ))
 
-        // 6. SwiftUI ZStack sibling AXStaticText overlay when caret is at 0
+        // 9. Exact Google Messages for Web Chrome AX capture regressions:
+        // Clicking the right side of the empty compose box reports AXDOMClassList=["input", "is-empty"],
+        // AXValue="Text message\n", AXNumberOfCharacters=13, AXSelectedTextRange={12, 0}.
         XCTAssertTrue(AXEngine.isPlaceholderValue(
-            "Work with Codex",
-            selectedRange: NSRange(location: 0, length: 0),
-            siblingStaticTexts: ["Work with Codex"]
+            "Text message\n",
+            selectedRange: NSRange(location: 12, length: 0),
+            cameFromDirectAXValue: true,
+            numberOfCharacters: 13,
+            firstCharStringForRange: "T",
+            description: "Type a text message to 343434",
+            title: "Type a text message to 343434",
+            domClasses: ["input", "is-empty"]
         ))
-
-        // 7. Real user-typed text (even when placeholderValue exists on the field) must NEVER be ignored
-        XCTAssertFalse(AXEngine.isPlaceholderValue(
-            "Fix the bug in AXEngine",
-            selectedRange: NSRange(location: 23, length: 0),
-            placeholderValue: "Work with Codex",
-            description: "Work with Codex"
+        // Quill / TipTap empty editors clicked at non-zero caret offset:
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Write a reply",
+            selectedRange: NSRange(location: 13, length: 0),
+            domClasses: ["ql-editor", "ql-blank"]
         ))
-        // Even if user placed cursor back at index 0 of their real draft:
+        XCTAssertTrue(AXEngine.isPlaceholderValue(
+            "Write a reply",
+            selectedRange: NSRange(location: 13, length: 0),
+            domClasses: ["ProseMirror", "is-editor-empty"]
+        ))
+        // Google Messages once user starts typing (framework removes "is-empty"):
         XCTAssertFalse(AXEngine.isPlaceholderValue(
-            "Fix the bug in AXEngine",
-            selectedRange: NSRange(location: 0, length: 0),
-            placeholderValue: "Work with Codex",
-            description: "Work with Codex"
+            "Hey Zoe",
+            selectedRange: NSRange(location: 7, length: 0),
+            description: "Type a text message to 343434",
+            domClasses: ["input"]
+        ))
+        // Tailwind-styled filled editor and bare "placeholder" class at non-zero caret must never suppress real text:
+        XCTAssertFalse(AXEngine.isPlaceholderValue(
+            "Explain closures",
+            selectedRange: NSRange(location: 16, length: 0),
+            domClasses: ["placeholder:text-gray-400", "placeholder-gray-500", "placeholder"]
         ))
     }
 }
