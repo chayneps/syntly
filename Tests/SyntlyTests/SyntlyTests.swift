@@ -804,6 +804,9 @@ final class SyntlyEndToEndTests: XCTestCase {
         let c5 = LLMService.normalizeChatCompletionsURL(from: "https://api.kirogateway.com/v1/chat/completions")
         XCTAssertEqual(c5?.absoluteString, "https://api.kirogateway.com/v1/chat/completions")
 
+        let c6 = LLMService.normalizeChatCompletionsURL(from: "https://generativelanguage.googleapis.com/v1beta/openai")
+        XCTAssertEqual(c6?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+
         // Models URL normalization
         let m1 = LLMService.normalizeModelsURL(from: "http://127.0.0.1:8317")
         XCTAssertEqual(m1?.absoluteString, "http://127.0.0.1:8317/v1/models")
@@ -813,6 +816,9 @@ final class SyntlyEndToEndTests: XCTestCase {
 
         let m3 = LLMService.normalizeModelsURL(from: "https://api.openai.com/v1/chat/completions")
         XCTAssertEqual(m3?.absoluteString, "https://api.openai.com/v1/models")
+
+        let m4 = LLMService.normalizeModelsURL(from: "https://generativelanguage.googleapis.com/v1beta/openai/")
+        XCTAssertEqual(m4?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/openai/models")
     }
 
     func testParseOpenAIChatCompletionsResponse() throws {
@@ -859,6 +865,30 @@ final class SyntlyEndToEndTests: XCTestCase {
         let openAI = APIProviderPreset.openAI
         XCTAssertEqual(openAI.defaultEndpoint, "https://api.openai.com/v1")
         XCTAssertTrue(openAI.requiresToken)
+
+        let googleAI = APIProviderPreset.googleAI
+        XCTAssertEqual(googleAI.defaultEndpoint, "https://generativelanguage.googleapis.com/v1beta/openai")
+        XCTAssertEqual(googleAI.defaultModel, "gemini-3.5-flash-lite")
+        XCTAssertEqual(googleAI.defaultRewriteModel, "gemini-3.8-flash")
+        XCTAssertTrue(googleAI.requiresToken)
+
+        // Sampling parameter compatibility for Gemini 3.5+ / 4 & Google endpoint
+        XCTAssertTrue(LLMService.shouldOmitSamplingTemperature(
+            model: "gemini-3.5-flash-lite",
+            endpoint: "https://generativelanguage.googleapis.com/v1beta/openai"
+        ))
+        XCTAssertTrue(LLMService.shouldOmitSamplingTemperature(
+            model: "google/gemini-3.8-flash",
+            endpoint: "https://openrouter.ai/api/v1"
+        ))
+        XCTAssertFalse(LLMService.shouldOmitSamplingTemperature(
+            model: "llama3.2",
+            endpoint: "http://localhost:11434/v1"
+        ))
+        XCTAssertEqual(
+            LLMService.normalizeModelID("models/gemini-3.5-flash-lite", forEndpoint: "https://generativelanguage.googleapis.com/v1beta/openai"),
+            "gemini-3.5-flash-lite"
+        )
     }
 
     func testConnectionTestSuccessAndFailure() async {
@@ -931,6 +961,26 @@ final class SyntlyEndToEndTests: XCTestCase {
 
         let models = try await service.fetchAvailableModels(endpoint: "http://127.0.0.1:8317/v1", token: "test-token")
         XCTAssertEqual(models, ["claude-3-5-sonnet", "gemini-3.8-flash-high", "gpt-4o-mini"])
+
+        // Google AI Studio /v1beta/openai/models returns "models/..." IDs; verify clean prefix stripping
+        MockGeminiURLProtocol.requestHandler = { request in
+            let googleModelsJson = """
+            {
+              "data": [
+                {"id": "models/gemini-3.5-flash-lite"},
+                {"id": "models/gemini-3.8-flash"},
+                {"id": "models/gemini-4-hydrogen"}
+              ]
+            }
+            """
+            let httpResponse = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (httpResponse, Data(googleModelsJson.utf8))
+        }
+        let googleModels = try await service.fetchAvailableModels(
+            endpoint: "https://generativelanguage.googleapis.com/v1beta/openai",
+            token: "gemini-key"
+        )
+        XCTAssertEqual(googleModels, ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"])
     }
 
     // MARK: - 3. Bullet Point & Numbered List Replacement Tests (Slack / Chromium DOM Drift)

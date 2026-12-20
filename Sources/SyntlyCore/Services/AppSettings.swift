@@ -209,9 +209,12 @@ public final class AppSettings: ObservableObject {
     ]
 
     public static let availableModels: [String] = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
         "gemini-3.8-flash-high",
-        "gemini-3-flash",
-        "gemini-2.5-flash",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
         "gpt-4o-mini",
         "gpt-4o",
         "claude-3-5-sonnet",
@@ -420,8 +423,9 @@ public final class AppSettings: ObservableObject {
         self.apiEndpoint = preset.defaultEndpoint
         if !preset.defaultModel.isEmpty {
             self.liveModel = preset.defaultModel
-            self.rewriteModel = preset.defaultModel
+            self.rewriteModel = preset.defaultRewriteModel
         }
+        self.discoveredModels = []
         self.connectionTestState = .idle
 
         if preset == .cliProxy && apiTokenInput.isEmpty {
@@ -492,6 +496,10 @@ public final class AppSettings: ObservableObject {
             return (host == "127.0.0.1" || host == "localhost") && url.port == 8317
         }
         return false
+    }
+
+    public var isPointingToGoogleAI: Bool {
+        activePreset == .googleAI || apiEndpoint.lowercased().contains("generativelanguage.googleapis.com")
     }
 
     public static func detectLocalCLIProxyKey() -> String? {

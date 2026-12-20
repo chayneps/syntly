@@ -291,7 +291,7 @@ public enum APIProviderPreset: String, CaseIterable, Identifiable, Codable {
         case .kiro: return "Kiro Gateway"
         case .openAI: return "OpenAI Official"
         case .openRouter: return "OpenRouter"
-        case .googleAI: return "Google AI Studio (OpenAI-compatible)"
+        case .googleAI: return "Google AI Studio (Gemini API)"
         case .custom: return "Custom OpenAI Endpoint"
         }
     }
@@ -316,9 +316,17 @@ public enum APIProviderPreset: String, CaseIterable, Identifiable, Codable {
         case .ollama: return "llama3.2"
         case .kiro: return "gpt-4o-mini"
         case .openAI: return "gpt-4o-mini"
-        case .openRouter: return "google/gemini-2.5-flash"
-        case .googleAI: return "gemini-2.5-flash"
+        case .openRouter: return "google/gemini-3.5-flash-lite"
+        case .googleAI: return "gemini-3.5-flash-lite"
         case .custom: return "gpt-4o-mini"
+        }
+    }
+
+    public var defaultRewriteModel: String {
+        switch self {
+        case .googleAI: return "gemini-3.8-flash"
+        case .openRouter: return "google/gemini-3.8-flash"
+        default: return defaultModel
         }
     }
 

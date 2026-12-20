@@ -9,6 +9,9 @@ public enum KeychainHelper {
     private static let service = "dev.syntly.app"
     private static let apiKeyAccount = "syntly_api_token"
     private static let legacyAccount = "gemini_api_key"
+    private static let isRunningUnderTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    private static let testLock = NSLock()
+    private static var inMemoryTestToken: String?
 
     private static var configURL: URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -19,6 +22,13 @@ public enum KeychainHelper {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return deleteAPIToken()
+        }
+
+        if isRunningUnderTests {
+            testLock.lock()
+            inMemoryTestToken = trimmed
+            testLock.unlock()
+            return true
         }
 
         // 1. Save to ~/.config/syntly/credentials.json with POSIX 0600 permissions
@@ -42,6 +52,12 @@ public enum KeychainHelper {
     }
 
     public static func loadAPIToken() -> String? {
+        if isRunningUnderTests {
+            testLock.lock()
+            defer { testLock.unlock() }
+            return inMemoryTestToken
+        }
+
         // 1. Try ~/.config/syntly/credentials.json first (fast, zero macOS password prompts)
         if let fileKey = loadFromFile(), !fileKey.isEmpty {
             return fileKey
@@ -63,6 +79,7 @@ public enum KeychainHelper {
                let data = item as? Data,
                let str = String(data: data, encoding: .utf8),
                !str.isEmpty {
+                _ = saveToFile(str)
                 return str
             }
         }
@@ -71,6 +88,13 @@ public enum KeychainHelper {
 
     @discardableResult
     public static func deleteAPIToken() -> Bool {
+        if isRunningUnderTests {
+            testLock.lock()
+            inMemoryTestToken = nil
+            testLock.unlock()
+            return true
+        }
+
         // Delete file
         let url = configURL
         try? FileManager.default.removeItem(at: url)

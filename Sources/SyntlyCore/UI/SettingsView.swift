@@ -140,6 +140,41 @@ public struct SettingsView: View {
                                     : "Required for cloud gateways. Saved securely in macOS Keychain."))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+
+                            if settings.isPointingToGoogleAI && settings.hasStoredAPIToken {
+                                Spacer()
+                                Button {
+                                    if let url = URL(string: "https://aistudio.google.com/apikey") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                } label: {
+                                    Text("Manage API Key ↗")
+                                        .font(.caption2)
+                                        .foregroundStyle(.blue)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if settings.isPointingToGoogleAI && !settings.hasStoredAPIToken {
+                            HStack(spacing: 8) {
+                                Button {
+                                    if let url = URL(string: "https://aistudio.google.com/apikey") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                } label: {
+                                    Label("Get API Key (Google AI Studio) ↗", systemImage: "key.fill")
+                                        .font(.caption)
+                                }
+                                .controlSize(.small)
+
+                                Text("Create a Gemini API key in Google AI Studio and paste it above.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }

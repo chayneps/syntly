@@ -583,6 +583,39 @@ public final class LLMService {
         return URL(string: "\(base)/v1/models")
     }
 
+    public static func isGoogleGenerativeLanguageEndpoint(_ endpoint: String) -> Bool {
+        endpoint.lowercased().contains("generativelanguage.googleapis.com")
+    }
+
+    public static func normalizeModelID(_ model: String, forEndpoint endpoint: String) -> String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isGoogleGenerativeLanguageEndpoint(endpoint) && trimmed.hasPrefix("models/") {
+            return String(trimmed.dropFirst("models/".count))
+        }
+        return trimmed
+    }
+
+    /// Google deprecated `temperature`, `top_p`, and `top_k` starting with Gemini 3.5 Flash-Lite / 3.6 Flash / Gemini 4,
+    /// and newer Gemini or reasoning models return HTTP 400 if `temperature` is sent.
+    public static func shouldOmitSamplingTemperature(model: String, endpoint: String) -> Bool {
+        if isGoogleGenerativeLanguageEndpoint(endpoint) {
+            return true
+        }
+        let lowerModel = model.lowercased()
+        let bareModel = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+        if bareModel.hasPrefix("gemini-3.5") ||
+           bareModel.hasPrefix("gemini-3.6") ||
+           bareModel.hasPrefix("gemini-3.8") ||
+           bareModel.hasPrefix("gemini-4") ||
+           bareModel.hasPrefix("o1") ||
+           bareModel.hasPrefix("o3") ||
+           bareModel.hasPrefix("o4") ||
+           bareModel.hasPrefix("gpt-5") {
+            return true
+        }
+        return false
+    }
+
     // MARK: - Universal Model Dispatch (OpenAI Chat Completions Protocol)
 
     private func generateJSON(prompt: String, model: String, isProofreadSchema: Bool) async throws -> String {
@@ -590,6 +623,8 @@ public final class LLMService {
         guard let url = Self.normalizeChatCompletionsURL(from: endpoint) else {
             throw LLMServiceError.invalidURL(endpoint)
         }
+
+        let resolvedModel = Self.normalizeModelID(model, forEndpoint: endpoint)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -601,14 +636,16 @@ public final class LLMService {
         }
 
         var payload: [String: Any] = [
-            "model": model,
+            "model": resolvedModel,
             "messages": [
                 ["role": "system", "content": "You are Synt(ax)ly, an expert AI writing assistant. You must return valid JSON only."],
                 ["role": "user", "content": prompt]
             ],
-            "temperature": 0.1,
             "response_format": ["type": "json_object"]
         ]
+        if !Self.shouldOmitSamplingTemperature(model: resolvedModel, endpoint: endpoint) {
+            payload["temperature"] = 0.1
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, response) = try await urlSession.data(for: request)
@@ -616,11 +653,19 @@ public final class LLMService {
             throw LLMServiceError.invalidResponse("No HTTP response received from \(endpoint)")
         }
 
-        // Graceful fallback: If server rejects response_format (HTTP 400), retry without it
+        // Graceful fallback: If server rejects response_format or temperature (HTTP 400), strip unsupported fields and retry
         if http.statusCode == 400 {
             let errBody = String(data: data, encoding: .utf8) ?? ""
-            if errBody.localizedCaseInsensitiveContains("response_format") {
+            var didModifyPayload = false
+            if errBody.localizedCaseInsensitiveContains("response_format") && payload["response_format"] != nil {
                 payload.removeValue(forKey: "response_format")
+                didModifyPayload = true
+            }
+            if errBody.localizedCaseInsensitiveContains("temperature") && payload["temperature"] != nil {
+                payload.removeValue(forKey: "temperature")
+                didModifyPayload = true
+            }
+            if didModifyPayload {
                 request.httpBody = try JSONSerialization.data(withJSONObject: payload)
                 let (retryData, retryResp) = try await urlSession.data(for: request)
                 if let retryHttp = retryResp as? HTTPURLResponse, (200...299).contains(retryHttp.statusCode) {
@@ -704,12 +749,13 @@ public final class LLMService {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
+        let resolvedModel = Self.normalizeModelID(model, forEndpoint: endpoint)
         let payload: [String: Any] = [
-            "model": model,
+            "model": resolvedModel,
             "messages": [
                 ["role": "user", "content": "Ping test. Respond with: {\"status\": \"ok\"}"]
             ],
-            "max_tokens": 15
+            "max_tokens": 128
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
             return .failure(message: "Failed to serialize test payload")
@@ -767,13 +813,13 @@ public final class LLMService {
             throw LLMServiceError.httpError(statusCode: code, message: Self.extractConciseErrorMessage(from: str, statusCode: code))
         }
 
-        var modelIDs: [String] = []
+        var modelSet = Set<String>()
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             // OpenAI format: {"data": [{"id": "model-id"}, ...]}
             if let list = json["data"] as? [[String: Any]] {
                 for item in list {
                     if let id = item["id"] as? String, !id.isEmpty {
-                        modelIDs.append(id)
+                        modelSet.insert(Self.normalizeModelID(id, forEndpoint: endpoint))
                     }
                 }
             }
@@ -781,12 +827,12 @@ public final class LLMService {
             if let models = json["models"] as? [[String: Any]] {
                 for item in models {
                     if let name = item["name"] as? String, !name.isEmpty {
-                        modelIDs.append(name)
+                        modelSet.insert(Self.normalizeModelID(name, forEndpoint: endpoint))
                     }
                 }
             }
         }
-        return modelIDs.sorted()
+        return modelSet.sorted()
     }
 
     public static func extractConciseErrorMessage(from body: String, statusCode: Int) -> String {
